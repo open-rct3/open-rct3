@@ -46,16 +46,24 @@ public class UnownedReferenceAnalyzer : DiagnosticAnalyzer {
         GeneratedCodeAnalysisFlags.None);
     context.EnableConcurrentExecution();
 
-    // Analyze member access expressions (field/property usage)
-    context.RegisterSyntaxNodeAction(AnalyzeMemberAccess, SyntaxKind.SimpleMemberAccessExpression);
+    // Analyze field accesses (identifier and member access usage)
+    context.RegisterSyntaxNodeAction(
+        c => AnalyzeAccess(c, (IdentifierNameSyntax)c.Node), SyntaxKind.IdentifierName);
+    context.RegisterSyntaxNodeAction(
+        c => AnalyzeAccess(c, (MemberAccessExpressionSyntax)c.Node), SyntaxKind.SimpleMemberAccessExpression);
   }
 
-  private void AnalyzeMemberAccess(SyntaxNodeAnalysisContext context) {
-    var memberAccess = (MemberAccessExpressionSyntax)context.Node;
-    var semanticModel = context.SemanticModel;
+  private void AnalyzeAccess(SyntaxNodeAnalysisContext context, ExpressionSyntax access) {
+    // Check if we're accessing .Target or .IsAlive, inexpensively, before asking for symbols
+    if (access.Parent is not MemberAccessExpressionSyntax parentAccess)
+      return;
+
+    var memberName = parentAccess.Name.Identifier.Text;
+    if (memberName != "Target" && memberName != "IsAlive")
+      return;
 
     // Get the symbol being accessed
-    if (semanticModel.GetSymbolInfo(memberAccess.Name).Symbol is not IFieldSymbol symbol)
+    if (context.SemanticModel.GetSymbolInfo(access).Symbol is not IFieldSymbol symbol)
       return;
 
     // Check if this field has the [Unowned] attribute
@@ -66,23 +74,16 @@ public class UnownedReferenceAnalyzer : DiagnosticAnalyzer {
     if (!IsWeakReferenceType(symbol.Type))
       return;
 
-    // Check if we're accessing .Target or .IsAlive without null check
-    var parent = memberAccess.Parent;
+    // Check if this access is protected by a null check
+    if (IsProtectedByNullCheck(access, symbol.Name))
+      return;
 
-    if (parent is MemberAccessExpressionSyntax parentAccess) {
-      var memberName = parentAccess.Name.Identifier.Text;
-      if (memberName == "Target" || memberName == "IsAlive") {
-        // Check if this access is protected by a null check
-        if (!IsProtectedByNullCheck(context, memberAccess)) {
-          var diagnostic = Diagnostic.Create(
-              Rule,
-              memberAccess.GetLocation(),
-              $"Unowned reference '{symbol.Name}' accessed without null check");
+    var diagnostic = Diagnostic.Create(
+        Rule,
+        access.GetLocation(),
+        $"Unowned reference '{symbol.Name}' accessed without null check");
 
-          context.ReportDiagnostic(diagnostic);
-        }
-      }
-    }
+    context.ReportDiagnostic(diagnostic);
   }
 
   private bool HasUnownedAttribute(IFieldSymbol symbol) => symbol.GetAttributes()
@@ -97,17 +98,15 @@ public class UnownedReferenceAnalyzer : DiagnosticAnalyzer {
     return false;
   }
 
-  private bool IsProtectedByNullCheck(SyntaxNodeAnalysisContext context, SyntaxNode memberAccess) {
+  private static bool IsProtectedByNullCheck(SyntaxNode access, string fieldName) {
     // Walk up the syntax tree to find if we're inside an if statement
     // checking for null or calling TryGetTarget
-    var current = memberAccess.Parent;
+    var current = access.Parent;
 
     while (current != null) {
       // Check for if (field != null) or if (field.TryGetTarget(...))
       if (current is IfStatementSyntax ifStatement) {
         var condition = ifStatement.Condition.ToString();
-        var fieldName = ((MemberAccessExpressionSyntax)memberAccess)
-            .Name.Identifier.Text;
 
         if (condition.Contains(fieldName) &&
             (condition.Contains("!= null") ||
