@@ -159,16 +159,18 @@ internal static class BinaryReaderExtensions {
   /// Reads a structure of type <typeparamref name="T"/> from the binary reader and returns the number of bytes read.
   /// </summary>
   public static uint Read<T>(this BinaryReader reader, out T data) {
-    byte[] bytes = reader.ReadBytes(Marshal.SizeOf(typeof(T)));
-
-    var handle = GCHandle.Alloc(bytes, GCHandleType.Pinned);
-    var ptr = handle.AddrOfPinnedObject();
-    if (ptr == nint.Zero) {
+    var size = Marshal.SizeOf(typeof(T));
+    // ReadBytes silently returns fewer bytes on a short stream; PtrToStructure would then read
+    // past the end of the pinned array, so validate the length before pinning anything.
+    byte[] bytes = reader.ReadBytes(size);
+    if (bytes.Length != size) {
       data = default!;
       return 0;
     }
+
+    var handle = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+    var ptr = handle.AddrOfPinnedObject();
     var structure = (T?)Marshal.PtrToStructure(ptr, typeof(T));
-    if (structure == null) data = default!;
     handle.Free();
 
     data = structure!;
@@ -512,7 +514,11 @@ internal static class TextureDecoding {
     var textures = new Texture[table.Length];
     for (var i = 0; i < table.Length; i++) {
       var flic = headersReader.ReadFlicHeader();
-      var mipCount = Convert.ToUInt32(ComputeMipCount(flic));
+      // Reference (btbl.rs::BitmapTable::decode_entry) iterates the FlicHeader's own mipcount
+      // field, not the geometric maximum: a table entry may store fewer mips than log2(w)+1.
+      // Using the geometric maximum here made the pixel cursor overrun on Main.common.ovl's
+      // tables, so clamp only to protect against a corrupt/garbage count.
+      var mipCount = Math.Min(flic.MipCount, Convert.ToUInt32(ComputeMipCount(flic)));
       textures[i] = new Texture(name, flic.Format, flic.Width, flic.Height, mipCount);
 
       // Reference (rct3tex.cpp::ReadTextures) sizes each mip independently. The base W/H are
